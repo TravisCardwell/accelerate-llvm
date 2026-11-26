@@ -95,9 +95,11 @@ main = do
       logHeader putLineOut timestamp backend opts mTag
 
       hr putLineLog "repository"
-      run_ putLineLog putLineErr "git" ["log", "--max-count=1", "--oneline"]
+      run NotTimed DieOnError putLineLog putLineErr
+        "git" ["log", "--max-count=1", "--oneline"]
       putLineLog BS.empty
-      run_ putLineLog putLineErr "git" ["status", "--short", "--branch"]
+      run NotTimed DieOnError putLineLog putLineErr
+        "git" ["status", "--short", "--branch"]
 
       forM_ ["cabal.project", "cabal.project.local"] $ \configFile -> do
         let configPath = projectRootDir </> configFile
@@ -107,22 +109,25 @@ main = do
           cat putLineLog configPath
 
       hr putLineOut "accelerate-llvm"
-      run putLineOut putLineErr "cabal" ["build", "accelerate-llvm"]
+      run Timed DieOnError putLineOut putLineErr
+        "cabal" ["build", "accelerate-llvm"]
 
       let pkg = "accelerate-llvm-" ++ backend
       hr putLineOut pkg
-      run putLineOut putLineErr "cabal" ["build", pkg]
+      run Timed DieOnError putLineOut putLineErr
+        "cabal" ["build", pkg]
 
       let tst = pkg ++ ":test:nofib-llvm-" ++ backend
       hr putLineOut tst
-      run putLineOut putLineErr "cabal" ["build", tst]
+      run Timed DieOnError putLineOut putLineErr
+        "cabal" ["build", tst]
 
       hr putLineOut "test"
       bin <- getBin putLineErr tst
       withSystemTempDirectory prefix $ \tmpDir -> do
         logDetails putLineOut bin tmpDir
         Env.setEnv "XDG_CACHE_HOME" tmpDir
-        run putLineOut putLineErr bin $
+        run Timed LogError putLineOut putLineErr bin $
           ["--color", "never", "--xml", xmlFile] ++ opts
 
       hr putLineOut "fin"
@@ -255,17 +260,25 @@ hr putLine label = do
       , ""
       ]
 
-run :: PutLine -> PutLine -> FilePath -> [String] -> IO ()
-run putLineOut putLineErr cmd args = run' timed putLineOut putLineErr cmd args
-  where
-    timed :: IO a -> IO a
-    timed m = do
-      timeBegin <- LocalTime.getZonedTime
-      mapM_ (putLineOut . TTC.toBS)
-        [ "Begin time: " ++ formatTime timeBegin
-        , ""
-        ]
-      x <- m
+data Timed = NotTimed | Timed
+  deriving (Eq, Show)
+
+data OnError = DieOnError | LogError
+  deriving (Eq, Show)
+
+run :: Timed -> OnError -> PutLine -> PutLine -> FilePath -> [String] -> IO ()
+run timed onError putLineOut putLineErr cmd args = do
+    timeBegin <- LocalTime.getZonedTime
+    when (timed == Timed) $ mapM_ (putLineOut . TTC.toBS)
+      [ "Begin time: " ++ formatTime timeBegin
+      , ""
+      ]
+    (exitCode, (), ()) <- CP.sourceProcessWithStreams
+      (Process.proc cmd args)
+      (pure ())
+      (sinkLines putLineOut)
+      (sinkLines putLineErr)
+    when (timed == Timed) $ do
       timeEnd <- LocalTime.getZonedTime
       let duration = LocalTime.diffLocalTime
             (LocalTime.zonedTimeToLocalTime timeEnd)
@@ -275,33 +288,7 @@ run putLineOut putLineErr cmd args = run' timed putLineOut putLineErr cmd args
         , "End time: " ++ formatTime timeEnd
         , "Duration: " ++ formatDuration duration
         ]
-      pure x
-
-run_ :: PutLine -> PutLine -> FilePath -> [String] -> IO ()
-run_ = run' id
-
-run'
-  :: (forall a. IO a -> IO a)
-  -> PutLine
-  -> PutLine
-  -> FilePath
-  -> [String]
-  -> IO ()
-run' timed putLineOut putLineErr cmd args = do
-    exitCode <- timed $ do
-      (exitCode, (), ()) <- CP.sourceProcessWithStreams
-        (Process.proc cmd args)
-        (pure ())
-        (sinkLines putLineOut)
-        (sinkLines putLineErr)
-      pure exitCode
-    checkSuccess exitCode
-  where
-    sinkLines :: PutLine -> ConduitT ByteString Void IO ()
-    sinkLines putLine = CC.linesUnboundedAscii .| CC.mapM_ putLine
-
-    checkSuccess :: Exit.ExitCode -> IO ()
-    checkSuccess = \case
+    case exitCode of
       Exit.ExitSuccess   -> pure ()
       Exit.ExitFailure n -> do
         mapM_ (putLineErr . TTC.toBS)
@@ -309,7 +296,11 @@ run' timed putLineOut putLineErr cmd args = do
           , "error: calling " ++ unwords (cmd : args)
               ++ "exited with code " ++ show n
           ]
-        Exit.exitWith $ Exit.ExitFailure (100 + n)
+        when (onError == DieOnError) $
+          Exit.exitWith $ Exit.ExitFailure (100 + n)
+  where
+    sinkLines :: PutLine -> ConduitT ByteString Void IO ()
+    sinkLines putLine = CC.linesUnboundedAscii .| CC.mapM_ putLine
 
 formatTime :: LocalTime.ZonedTime -> String
 formatTime = TF.formatTime TF.defaultTimeLocale "%Y-%m-%d %H:%M:%S"
