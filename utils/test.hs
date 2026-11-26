@@ -80,7 +80,7 @@ backends = ["native", "ptx"]
 main :: IO ()
 main = do
     timestamp <- formatTimestamp <$> LocalTime.getZonedTime
-    (backend, opts, mTag) <- parseArgs
+    (backend, mTag, opts) <- parseArgs
     projectRootDir <- findProjectRoot
     checkSubmodules
     let prefix = "acc-nofib-" ++ backend ++ "-"
@@ -139,18 +139,18 @@ type Backend = String
 type Option  = String
 type Tag     = String
 
-parseArgs :: IO (Backend, [Option], Maybe Tag)
+parseArgs :: IO (Backend, Maybe Tag, [Option])
 parseArgs = do
     args <- Env.getArgs
     when ("--help" `elem` args) $ usageExit False
-    case fmap (List.span isOption) <$> List.uncons args of
-      Just (backend, (opts, args'))
-        | isValidBackend backend -> case args' of
-            []                 -> pure (backend, opts, Nothing)
-            [tag]
-              | isValidTag tag -> pure (backend, opts, Just tag)
-              | otherwise      -> errorExit $ "invalid tag: " ++ show tag
-            _otherwise         -> usageExit True
+    case List.uncons args of
+      Just (backend, args')
+        | isValidBackend backend -> case List.uncons args' of
+            Just (arg, opts)
+              | isOption arg   -> pure (backend, Nothing, args')
+              | isValidTag arg -> pure (backend, Just arg, opts)
+              | otherwise      -> errorExit $ "invalid tag: " ++ show arg
+            Nothing -> pure (backend, Nothing, [])
         | otherwise -> errorExit $ "invalid backend: " ++ show backend
       Nothing -> usageExit True
   where
@@ -179,11 +179,11 @@ parseArgs = do
     usageExit isError = do
       progName <- Env.getProgName
       mapM_ (if isError then IO.hPutStrLn IO.stderr else putStrLn)
-        [ "Usage: " ++ progName ++ " BACKEND [OPTIONS] [tag]"
+        [ "Usage: " ++ progName ++ " BACKEND [TAG] [OPTIONS]"
         , ""
         , "Backends: " ++ List.intercalate ", " backends
+        , "Tag:      filename tag (/^[0-9A-Z_a-z][-0-9A-Z_a-z]*$/)"
         , "Options:  options to pass to the Tasty executable"
-        , "Tag:      filename tag (/^[-0-9A-Z_a-z]+$/)"
         ]
       Exit.exitWith $ if isError then Exit.ExitFailure 2 else Exit.ExitSuccess
 
