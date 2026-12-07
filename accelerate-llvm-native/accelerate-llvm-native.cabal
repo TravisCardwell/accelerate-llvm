@@ -135,21 +135,21 @@ Library
         , deepseq                       >= 1.4.8
         , directory                     >= 1.3.7.1
         , filepath                      >= 1.4.2.2
-        , formatting                    >= 7.0
+        , formatting                    >= 7.2
         , ghc                           >= 9.4.8
-        -- , hashable                      >= 1.0
+        -- , hashable                      >= 1.4.3
         -- , llvm-pretty                   >= 0.12
-        , microlens                     >= 0.4
-        , microlens-mtl                 >= 0.2
+        , microlens                     >= 0.4.13.1
+        , microlens-mtl                 >= 0.2.0.3
         , mtl                           >= 2.2.2
           -- only used to render llvm-pretty output
-        , pretty
+        , pretty                        >= 1.1.3.6
           -- used to pretty print intermediate representations of the compiler
-        , prettyprinter                 >= 1.7
+        , prettyprinter                 >= 1.7.1
         , process                       >= 1.6.18
         , template-haskell              >= 2.19
         , text                          >= 2.0.2
-        -- , unique
+        -- , unique                        >= 0.0.1
 
   hs-source-dirs:
         src
@@ -170,7 +170,7 @@ Library
 
   if os(windows)
     build-depends:
-          Win32
+          Win32                         >= 2.12
   else
     build-depends:
           unix                          >= 2.7.3
@@ -198,13 +198,20 @@ test-suite nofib-llvm-native
   other-modules:
     Data.Array.Accelerate.LLVM.Native.NoFib.RunQ
 
+  -- Internal dependencies
   build-depends:
-          base                          >= 4.17.2.1
+        , accelerate-llvm-native
+
+  -- Inherited dependencies
+  build-depends:
+        , base
         , accelerate
         , accelerate:nofib
-        , accelerate-llvm-native
-        , tasty
-        , tasty-hunit
+
+  -- External dependencies
+  build-depends:
+        , tasty                         >= 1.4.3
+        , tasty-hunit                   >= 0.10.1
 
   default-language:
         Haskell2010
