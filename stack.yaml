@@ -34,7 +34,7 @@ extra-deps:
   # Comment out the following when developing the Tracy packages locally.
 
   - git: https://github.com/AccelerateHS/accelerate-tracy.git
-    commit: '072f54535091f949e504d3ca68ce002e0f812ed9'
+    commit: 'a3809504b718033273401fd422617ce138ca041f'
     subdirs:
       - accelerate-tracy-lib
       - accelerate-tracy-capture
