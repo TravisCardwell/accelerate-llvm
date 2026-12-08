@@ -424,28 +424,55 @@ coroutineDeclareValue coroutine inAwhile isInOut tp val keepRegister = do
           return ()
   return $ Value isInOut tp inAwhile
     (if keepRegister && valueInRegister tp then val else Nothing)
-    (Just offset)
+    (Just (Field inAwhile offset))
 
--- | Get a pointer to a field in the coroutine struct, given its type, offset,
--- and whether it was *declared* in an awhile (not whether it is *used* in an
--- awhile)
-coroutineField :: PrimType tp -> InAwhile -> Int -> CodeGen Native (Operand (Ptr tp))
-coroutineField tp inAwhile offset = do
-  byteOffset <-
-    if inAwhile
-      then do
-        slotIdx8  <- instr' $ Load NonVolatile operandAwhileSlotIdx Nothing
-        slotIdx   <- instr' $ Ext (IntegralBoundedType TypeWord8) (IntegralBoundedType TypeInt) slotIdx8
-        slotBytes <- instr' $ Mul (IntegralNumType TypeInt) slotIdx (integral TypeInt stride)
-        instr'              $ Add (IntegralNumType TypeInt) slotBytes (integral TypeInt offset)
-      else
-        return (integral TypeInt offset)
+-- | Get a pointer to a field in the coroutine struct
+coroutineFieldAt
+  :: PrimType tp            -- ^ Field type
+  -> Maybe (Operand Word8)  -- ^ Slot index, when applicable
+  -> Int                    -- ^ Offset
+  -> CodeGen Native (Operand (Ptr tp))
+coroutineFieldAt tp mSlotIdx8 offset = do
+  byteOffset <- case mSlotIdx8 of
+    Just slotIdx8 -> do
+      slotIdx   <- instr' $ Ext (IntegralBoundedType TypeWord8) (IntegralBoundedType TypeInt) slotIdx8
+      slotBytes <- instr' $ Mul (IntegralNumType TypeInt) slotIdx (integral TypeInt stride)
+      instr'              $ Add (IntegralNumType TypeInt) slotBytes (integral TypeInt offset)
+    Nothing ->
+      return (integral TypeInt offset)
   ptr <- instr' $ GetElementPtr (GEP1 operandProgram byteOffset)
   return (ptrCast tp ptr)
   where
     -- Size of one element, rounded up to alignment
     stride :: Int
     stride = uncurry makeAligned $ primSizeAlignment tp
+
+-- | Get a pointer to a field in the coroutine struct, loading the slot index
+-- when *declared* @inAwhile@
+coroutineField :: PrimType tp -> InAwhile -> Int -> CodeGen Native (Operand (Ptr tp))
+coroutineField tp inAwhile offset
+  | inAwhile  = do
+      slotIdx8 <- instr' $ Load NonVolatile operandAwhileSlotIdx Nothing
+      coroutineFieldAt tp (Just slotIdx8) offset
+  | otherwise =
+      coroutineFieldAt tp Nothing offset
+
+data Location
+  = Field InAwhile Int  -- ^ A field, per slot if @InAwhile@
+  | NextSlot Int        -- ^ Field in the slot of the next iteration
+
+locationPtr :: PrimType t -> Location -> CodeGen Native (Operand (Ptr t))
+locationPtr tp = \case
+  Field inAwhile offset -> coroutineField tp inAwhile offset
+  NextSlot offset -> do
+    slot <- nextSlotIdx
+    coroutineFieldAt tp (Just slot) offset
+
+nextSlotIdx :: CodeGen Native (Operand Word8)
+nextSlotIdx = do
+  slot  <- instr' $ Load NonVolatile operandAwhileSlotIdx Nothing
+  slot1 <- instr' $ Add numType slot (integral TypeWord8 1)
+  instr' $ BAnd TypeWord8 slot1 (integral TypeWord8 $ fromIntegral awhileConcurrentStates - 1)
 
 baseBufferEltR :: BaseR tp -> Either (ReprBaseR tp :~: BufferEltR (ReprBaseR tp)) (ScalarType (ReprBaseR tp))
 baseBufferEltR = \case
@@ -491,9 +518,9 @@ data Value t
     -- this is needed, via prepareYield).
     -- This field may only be set to Just if valueInRegister returns True.
     !(Maybe (Operand (ReprBaseR t)))
-    -- | If stored in the struct of the coroutine, the offset in that struct.
+    -- | If stored in the struct of the coroutine, the location in that struct.
     -- At least one of this field and the previous field should be Just.
-    !(Maybe Int)
+    !(Maybe Location)
 
 valueInRegister :: BaseR t -> Bool
 valueInRegister BaseRground{} = True
@@ -506,7 +533,7 @@ prjPtr i = valuePtr . prj' i
 
 valuePtr :: Value t -> CodeGen Native (Operand (Ptr (StorageBaseR t)))
 valuePtr = \case
-  Value _ tp inAwhile _ (Just offset) -> coroutineField (toStoragePrimType tp) inAwhile offset
+  Value _ tp _ _ (Just location) -> locationPtr (toStoragePrimType tp) location
   Value _ _ _ _ Nothing -> internalError "Expected value in struct"
 
 prjValue :: Idx env t -> Env' env -> CodeGen Native (Operand (ReprBaseR t))
@@ -515,14 +542,15 @@ prjValue i = valueOperand . prj' i
 valueOperand :: Value t -> CodeGen Native (Operand (ReprBaseR t))
 valueOperand = \case
   Value _ _ _ (Just operand) _ -> return operand
-  Value _ tp inAwhile _ (Just offset) -> do
-    ptr <- coroutineField (toStoragePrimType tp) inAwhile offset
+  v@(Value _ tp _ _ Just{}) -> do
+    ptr <- valuePtr v
     case baseBufferEltR tp of
-        Right t
-          | Refl <- scalarReprBase t ->
-            load NonVolatile t ptr Nothing
-        Left Refl -> do
-          instrMD' (Load NonVolatile ptr Nothing) (bufferMetadata' Nothing)
+      Right t
+        | Refl <- scalarReprBase t -> load NonVolatile t ptr Nothing
+      Left Refl -> do
+        instrMD' (Load NonVolatile ptr Nothing) (bufferMetadata' Nothing)
+  Value _ _ _ Nothing Nothing ->
+    internalError "Value should have register or/and struct storage"
 
 prepareYield :: CoroutineBuilder -> Bool -> Env' env -> CodeGen Native (Env' env)
 prepareYield coroutine keepRegister = mapMEnv (moveToStruct coroutine keepRegister)
@@ -603,9 +631,17 @@ convert coroutine imports inAwhile env = \case
       envNext <- prepareYield coroutine False $ subsetEnv (splitSubsetRight split) env'
       convert coroutine imports inAwhile envNext next
 
-  -- TODO Awhile
+  Awhile split1 split2 io step initial next
+    | inAwhile -> internalError "Awhile cannot be nested; outer Awhile should have been converted to AwhileSeq"
+    | otherwise -> do
+        (envI, env') <- forkEnv split1 env
+        convertAwhileInitial envI split1 initial
+        convertAwhile coroutine imports env' split2 io step (prjValues initial envI) next
 
-  -- TODO AwhileSeq
+  AwhileSeq split1 split2 io step initial next -> do
+    (envI, env') <- forkEnv split1 env
+    convertAwhileInitial envI split1 initial
+    convertAwhileSeq coroutine imports inAwhile env' split2 io step (prjValues initial envI) next
 
   Spawn split a b -> do
     -- Move variables used by 'a' to the coroutine struct. We still keep them
@@ -712,30 +748,22 @@ subEnv subset env = do
   release env $ IdxSet.subsetDropped subset
   return $ subsetEnv subset env
 
--- | Increment reference counts for bindings in the set
-retain :: Env' env -> IdxSet env -> CodeGen Native ()
-retain =
-  refCount (Label "accelerate_buffer_retain") (Label "accelerate_ref_retain")
+retain, release :: Env' env -> IdxSet env -> CodeGen Native ()
+retain  env set = IdxSet.envForEach env set retainValue
+release env set = IdxSet.envForEach env set releaseValue
 
--- | Decrement reference counts for bindings in the set
-release :: Env' env -> IdxSet env -> CodeGen Native ()
-release =
-  refCount (Label "accelerate_buffer_release") (Label "accelerate_ref_release")
+retainValue, releaseValue :: Value t -> CodeGen Native ()
+retainValue =
+  refCountValue (Label "accelerate_buffer_retain")  (Label "accelerate_ref_retain")
+releaseValue =
+  refCountValue (Label "accelerate_buffer_release") (Label "accelerate_ref_release")
 
-refCount :: Label -> Label -> Env' env -> IdxSet env -> CodeGen Native ()
-refCount bufferFn refFn env = (`go` env) . IdxSet.unIdxSet
+refCountValue :: Label -> Label -> Value t -> CodeGen Native ()
+refCountValue bufferFn refFn v@(Value _ tp _ _ _) = case tp of
+  BaseRground GroundRbuffer{} -> callFn bufferFn =<< valueOperand v
+  BaseRref    GroundRbuffer{} -> callFn refFn    =<< valuePtr     v
+  _otherwise                  -> return ()
   where
-    go :: PartialEnv IdxSet.Present env' -> Env' env' -> CodeGen Native ()
-    go PEnd        _             = return ()
-    go (PPush s _) (Push env' v) = go s env' >> binding v
-    go (PNone s)   (Push env' _) = go s env'
-
-    binding :: Value t -> CodeGen Native ()
-    binding v@(Value _ tp _ _ _) = case tp of
-      BaseRground GroundRbuffer{} -> callFn bufferFn =<< valueOperand v
-      BaseRref    GroundRbuffer{} -> callFn refFn    =<< valuePtr     v
-      _otherwise                  -> return ()
-
     callFn :: Label -> Operand (Ptr t) -> CodeGen Native ()
     callFn fn ptr = do
       ptr' <- instr' $ PtrCast (primType @(Ptr Int8)) ptr
@@ -744,6 +772,411 @@ refCount bufferFn refFn env = (`go` env) . IdxSet.unIdxSet
         (LLVM.ArgumentsCons ptr' [] LLVM.ArgumentsNil)
         []
       return ()
+
+needsRC :: BaseR t -> Bool
+needsRC = \case
+  BaseRground GroundRbuffer{} -> True
+  BaseRref    GroundRbuffer{} -> True
+  _otherwise                  -> False
+
+type Values = TupR Value
+
+prjValues :: BaseVars env t -> Env' env -> Values t
+prjValues vars env = mapTupR (\(Var _ idx) -> prj' idx env) vars
+
+convertBind
+  :: Env' env
+  -> BLeftHandSide t env env'
+  -> Values t
+  -> CodeGen Native (Env' env')
+convertBind env LeftHandSideSingle{}     (TupRsingle v) =
+  return $ Push env v
+convertBind env (LeftHandSidePair l1 l2) (TupRpair v1 v2) = do
+  env' <- convertBind env l1 v1
+  convertBind env' l2 v2
+convertBind env LeftHandSideWildcard{}   vs = do
+  forM_ (flattenTupR vs) $ \(Exists v) -> releaseValue v
+  return env
+convertBind _   _                        _ =
+  internalError "convertBind: Tuple mismatch"
+
+convertUnaryFun
+  :: CoroutineBuilder
+  -> ImportsBuilder
+  -> InAwhile
+  -> Env' env
+  -> UniformScheduleFunRC NativeKernel env (a -> ())
+  -> Values a
+  -> CodeGen Native ()
+convertUnaryFun coroutine imports inAwhile env (Slam lhs (Sbody body)) arg = do
+  env' <- convertBind env lhs arg
+  convert coroutine imports inAwhile env' body
+convertUnaryFun _ _ _ _ _ _ =
+  internalError "Expected function with one argument"
+
+convertBinaryFun
+  :: CoroutineBuilder
+  -> ImportsBuilder
+  -> InAwhile
+  -> Env' env
+  -> UniformScheduleFunRC NativeKernel env (a -> b -> ())
+  -> Values a
+  -> Values b
+  -> CodeGen Native ()
+convertBinaryFun coroutine imports inAwhile env (Slam lhs1 (Slam lhs2 f)) x y =
+  convertUnaryFun coroutine imports inAwhile env (Slam (LeftHandSidePair lhs1 lhs2) f) (TupRpair x y)
+convertBinaryFun _ _ _ _ _ _ _ =
+  internalError "Expected function with two arguments"
+
+convertTernaryFun
+  :: CoroutineBuilder
+  -> ImportsBuilder
+  -> InAwhile
+  -> Env' env
+  -> UniformScheduleFunRC NativeKernel env (a -> b -> c -> ())
+  -> Values a
+  -> Values b
+  -> Values c
+  -> CodeGen Native ()
+convertTernaryFun coroutine imports inAwhile env (Slam lhs1 (Slam lhs2 f)) x y z =
+  convertBinaryFun coroutine imports inAwhile env (Slam (LeftHandSidePair lhs1 lhs2) f) (TupRpair x y) z
+convertTernaryFun _ _ _ _ _ _ _ _ =
+  internalError "Expected function with three arguments"
+
+-- | Retain values used multiple times in the initial value of a loop
+convertAwhileInitial
+  :: Env' envI
+  -> Split True env envI env'
+  -> BaseVars envI t
+  -> CodeGen Native ()
+convertAwhileInitial env split initial =
+  forM_ (awhileInitialRCRetains needsRC split initial) $ \(Exists var, count) ->
+    replicateM_ count . retainValue $ prj' (varIdx var) env
+
+-- | Offsets of 'InputOutputR' fields
+data IOFields = IOUnit | IOLeaf Int | IOPair IOFields IOFields
+
+declareAwhileIO
+  :: CoroutineBuilder
+  -> InAwhile
+  -> InputOutputR input output
+  -> CodeGen Native IOFields
+declareAwhileIO coroutine inAwhile = \case
+  InputOutputRunit ->
+    return IOUnit
+  InputOutputRpair io1 io2 ->
+    IOPair
+      <$> declareAwhileIO coroutine inAwhile io1
+      <*> declareAwhileIO coroutine inAwhile io2
+  InputOutputRsignal ->
+    IOLeaf
+      <$> coroutineDeclare coroutine inAwhile (toStoragePrimType BaseRsignal)
+  InputOutputRref t ->
+    IOLeaf
+      <$> coroutineDeclare coroutine inAwhile (toStoragePrimType (BaseRref t))
+
+awhileIOValues
+  :: InAwhile
+  -> (Int -> Location)
+  -> InputOutputR input output
+  -> IOFields
+  -> (Values output, Values input)
+awhileIOValues inAwhile location = go
+  where
+    go :: InputOutputR input' output' -> IOFields -> (Values output', Values input')
+    go InputOutputRunit _ =
+      (TupRunit, TupRunit)
+    go (InputOutputRpair io1 io2) (IOPair f1 f2)
+      | (o1, i1) <- go io1 f1
+      , (o2, i2) <- go io2 f2
+      = (TupRpair o1 o2, TupRpair i1 i2)
+    go InputOutputRsignal (IOLeaf offset) =
+      (single BaseRsignalResolver offset, single BaseRsignal offset)
+    go (InputOutputRref t) (IOLeaf offset) =
+      (single (BaseRrefWrite t) offset, single (BaseRref t) offset)
+    go _ _ =
+      internalError "Tuple mismatch"
+
+    single :: BaseR t -> Int -> Values t
+    single tp offset = TupRsingle $
+      Value False tp inAwhile Nothing (Just (location offset))
+
+-- | Setup output variables of an iteration (input for next iteration)
+bindAwhileIO
+  :: InAwhile
+  -> (Int -> Location)
+  -> InputOutputR input output
+  -> IOFields
+  -> CodeGen Native (Values output, Values input)
+bindAwhileIO inAwhile location io fields = do
+  let (output, nextInput) = awhileIOValues inAwhile location io fields
+  forM_ (flattenTupR output) $ \(Exists v) -> initOutput v
+  return (output, nextInput)
+  where
+    initOutput :: Value t -> CodeGen Native ()
+    initOutput v@(Value _ tp _ _ _) = case tp of
+      BaseRsignalResolver -> do
+        ptr <- valuePtr v
+        -- Unresolved
+        storeWord 0 ptr
+      BaseRrefWrite GroundRbuffer{} -> do
+        ptr <- valuePtr v
+        -- Unfilled, one reference; see [reference counting for Ref]
+        storeWord 3 $ ptrCast (primType @Word) ptr
+        --ptr  <- instr' $ PtrCast (primType @(Ptr Word)) ptr'
+        --void . instr' $ Store NonVolatile ptr (integral TypeWord 3) Nothing
+      _ -> return ()
+
+storeWord :: Word -> Operand (Ptr Word) -> CodeGen Native ()
+storeWord w ptr = void . instr' $
+  Store NonVolatile ptr (integral TypeWord w) Nothing
+
+-- | 'AwhileSeq' code generation
+convertAwhileSeq
+  :: CoroutineBuilder
+  -> ImportsBuilder
+  -> InAwhile
+  -> Env' env
+  -> Split True env envS envN
+  -> InputOutputR input output
+  -> UniformScheduleFunRC NativeKernel envS (input -> OutputRef PrimBool -> output -> ())
+  -> Values input
+  -> UniformScheduleRC NativeKernel envN
+  -> CodeGen Native ()
+convertAwhileSeq coroutine imports inAwhile env split io step initialInput next = do
+  inputFields  <- declareAwhileIO  coroutine inAwhile io
+  outputFields <- declareAwhileIO  coroutine inAwhile io
+  condOffset   <- coroutineDeclare coroutine inAwhile (primType @PrimBool)
+  let (_, input) = awhileIOValues inAwhile (Field inAwhile) io inputFields
+      condition = TupRsingle $
+        Value
+          False
+          (BaseRrefWrite (GroundRscalar (scalarType @PrimBool)))
+          inAwhile
+          Nothing
+          (Just (Field inAwhile condOffset))
+
+  -- Every iteration reads its input from the same fields, so this copies the
+  -- initial values there.  This is valid since 'AwhileSeq' has no signals in
+  -- its state, so references are already filled and move along with the
+  -- values.
+  copyValues initialInput input
+
+  env' <- prepareYield coroutine False env
+
+  blockBody <- newBlock "awhile.seq.body"
+  blockCont <- newBlock "awhile.seq.continue"
+  blockExit <- newBlock "awhile.seq.exit"
+  _ <- br blockBody
+
+  setBlock blockBody
+  -- Retain initial values
+  retain env' (IdxSet.splitLeft split)
+
+  -- Setup output variables for this iteration (input for next iteration)
+  (output, nextInput) <- bindAwhileIO inAwhile (Field inAwhile) io outputFields
+
+  -- Execute a step
+  let envS = subsetEnv (splitSubsetLeft split) env'
+  convertTernaryFun coroutine imports inAwhile envS step input condition output
+
+  -- Check condition
+  condPtr <- coroutineField (primType @PrimBool) inAwhile condOffset
+  cond8   <- instr' $ Load NonVolatile condPtr Nothing
+  cond    <- instr  $ IntToBool TypeWord8 cond8
+  _ <- cbr cond blockCont blockExit
+
+  setBlock blockCont
+  copyValues nextInput input
+  _ <- br blockBody
+
+  -- End of loop
+  setBlock blockExit
+  -- Release bindings only used by the step function
+  release env' (IdxSet.splitOnlyLeft split)
+  convert coroutine imports inAwhile (subsetEnv (splitSubsetRight split) env') next
+  where
+    copyValues :: Values t -> Values t -> CodeGen Native ()
+    copyValues TupRunit TupRunit = return ()
+    copyValues (TupRpair x1 y1) (TupRpair x2 y2) = do
+      copyValues x1 x2
+      copyValues y1 y2
+    copyValues (TupRsingle src) (TupRsingle dst) = do
+      srcPtr <- valuePtr src
+      dstPtr <- valuePtr dst
+      x <- instr' $ Load  NonVolatile srcPtr   Nothing
+      _ <- instr' $ Store NonVolatile dstPtr x Nothing
+      return ()
+    copyValues _ _ =
+      internalError "Tuple mismatch"
+
+-- | 'Awhile' code generation
+--
+-- An iteration starts when the condition of the previous iteration is known.
+-- Each iteration runs in a slot (iteration index modulo
+-- @awhileConcurrentStates@) and writes output to the next slot only after
+-- the iteration that used that slot has finished.
+convertAwhile
+  :: CoroutineBuilder
+  -> ImportsBuilder
+  -> Env' env
+  -> Split True env envS envN
+  -> InputOutputR input output
+  -> UniformScheduleFunRC NativeKernel envS (input -> Output PrimBool -> output -> ())
+  -> Values input
+  -> UniformScheduleRC NativeKernel envN
+  -> CodeGen Native ()
+convertAwhile coroutine imports env split io step initialInput next = do
+  -- State of the loop, one copy per slot
+  inputFields <- declareAwhileIO  coroutine True io
+  -- Resolved when condition of previous iteration is known
+  condSignal  <- coroutineDeclare coroutine True (primType @Word)
+  condValue   <- coroutineDeclare coroutine True (primType @PrimBool)
+  let condition =
+        TupRpair
+          ( TupRsingle
+          $ Value False BaseRsignalResolver True Nothing
+          $ Just (NextSlot condSignal)
+          )
+          ( TupRsingle
+          $ Value False (BaseRrefWrite (GroundRscalar (scalarType @PrimBool))) True Nothing
+          $ Just (NextSlot condValue)
+          )
+  -- Resolved when iteration in this close is finished
+  doneSignal   <- coroutineDeclare coroutine True (primType @Word)
+  waiterOffset <- coroutineDeclare coroutine True typeSignalWaiter
+
+  env' <- prepareYield coroutine False env
+
+  (checkIdx, blockCheck) <- coroutineBlock coroutine
+  (startIdx, blockStart) <- coroutineBlock coroutine
+  blockWait <- newBlock "awhile.wait"
+  blockExit <- newBlock "awhile.exit"
+
+  let iteration input = do
+        -- Retain initial values
+        retain env' (IdxSet.splitLeft split)
+
+        -- This slot is in use until the iteration has finished
+        storeWord 0 =<< locationPtr (primType @Word) (Field True doneSignal)
+
+        -- Setup output variables for this iteration (input for next iteration)
+        (output, _) <- bindAwhileIO True NextSlot io inputFields
+        signalPtr <- locationPtr (primType @Word) (NextSlot condSignal)
+        storeWord 0 signalPtr
+
+        -- Check condition when avaiable; blockCheck runs in next iteration/slot
+        slot'    <- nextSlotIdx
+        location <- computeAwhileLocation slot' (boolean False) (fromIntegral checkIdx)
+        waiter   <- coroutineFieldAt typeSignalWaiter (Just slot') waiterOffset
+        callScheduleAfter location signalPtr waiter
+
+        -- Execute a step
+        let envS = subsetEnv (splitSubsetLeft split) env'
+        convertTernaryFun coroutine imports True envS step input condition output
+
+        -- Free slot at end of the iteration
+        callSignalResolve =<< locationPtr (primType @Word) (Field True doneSignal)
+        returnNull
+
+  -- Intialize slots (all free)
+  forM_ [0 .. fromIntegral awhileConcurrentStates - 1] $ \slot ->
+    storeWord 1 =<<
+      coroutineFieldAt (primType @Word) (Just (integral TypeWord8 slot)) doneSignal
+  _ <- instr' $ Store NonVolatile operandAwhileSlotIdx (integral TypeWord8 0) Nothing
+
+  -- First iteration, in slot 0 with initial values as input
+  iteration initialInput
+
+  setBlock blockCheck
+  condPtr <- coroutineField (primType @PrimBool) True condValue
+  cond8   <- instr' $ Load NonVolatile condPtr Nothing
+  cond    <- instr  $ IntToBool TypeWord8 cond8
+  _ <- cbr cond blockWait blockExit
+
+  -- Wait until previous iteration in next slot has finished
+  setBlock blockWait
+  doneNext  <- locationPtr (primType @Word) (NextSlot doneSignal)
+  waiter    <- coroutineField typeSignalWaiter True waiterOffset
+  location  <- computeLocation True (fromIntegral startIdx)
+  scheduled <- callScheduleAfterOr location doneNext waiter
+  _ <- cbr scheduled (newBlockNamed "return") blockStart
+
+  -- Non-initial iteration, with input from fields in the current slot
+  setBlock blockStart
+  iteration $ snd (awhileIOValues True (Field True) io inputFields)
+
+  -- End of loop
+  setBlock blockExit
+  -- Release bindings only used by the step function
+  release env' (IdxSet.splitOnlyLeft split)
+  convert coroutine imports False (subsetEnv (splitSubsetRight split) env') next
+
+-- | Start next iteration as soon as its signal becomes available
+callScheduleAfter
+  :: Operand Word32
+  -> Operand (Ptr Word)
+  -> Operand (Ptr (Struct (Ptr Int8, (Int32, Ptr Int8))))
+  -> CodeGen Native ()
+callScheduleAfter location signal waiter = do
+  _ <- callLocal
+    ( LLVM.lamUnnamed primType
+    $ LLVM.lamUnnamed primType
+    $ LLVM.lamUnnamed primType
+    $ LLVM.lamUnnamed primType
+    $ LLVM.lamUnnamed (PtrPrimType typeSignalWaiter defaultAddrSpace)
+    $ LLVM.Body VoidType Nothing (Label "accelerate_schedule_after")
+    )
+    ( LLVM.ArgumentsCons operandWorkers []
+    $ LLVM.ArgumentsCons operandProgram []
+    $ LLVM.ArgumentsCons location []
+    $ LLVM.ArgumentsCons signal []
+    $ LLVM.ArgumentsCons waiter []
+      LLVM.ArgumentsNil
+    )
+    []
+  return ()
+
+-- | Check if the program is scheduled to resume after the signal is resolved
+--
+-- This function returns 'False' when the signal has already been resolved.
+callScheduleAfterOr
+  :: Operand Word32
+  -> Operand (Ptr Word)
+  -> Operand (Ptr (Struct (Ptr Int8, (Int32, Ptr Int8))))
+  -> CodeGen Native (Operands Bool)
+callScheduleAfterOr location signal waiter = do
+  p <- callLocal
+    ( LLVM.lamUnnamed primType
+    $ LLVM.lamUnnamed primType
+    $ LLVM.lamUnnamed primType
+    $ LLVM.lamUnnamed primType
+    $ LLVM.lamUnnamed (PtrPrimType typeSignalWaiter defaultAddrSpace)
+    $ LLVM.Body type' Nothing (Label "accelerate_schedule_after_or")
+    )
+    ( LLVM.ArgumentsCons operandWorkers []
+    $ LLVM.ArgumentsCons operandProgram []
+    $ LLVM.ArgumentsCons location []
+    $ LLVM.ArgumentsCons signal []
+    $ LLVM.ArgumentsCons waiter []
+      LLVM.ArgumentsNil
+    )
+    []
+  instr $ IntToBool TypeWord8 p
+
+callSignalResolve :: Operand (Ptr Word) -> CodeGen Native ()
+callSignalResolve signal = do
+  _ <- callLocal
+    ( LLVM.lamUnnamed primType
+    $ LLVM.lamUnnamed primType
+    $ LLVM.Body VoidType Nothing (Label "accelerate_signal_resolve")
+    )
+    ( LLVM.ArgumentsCons operandWorkers []
+    $ LLVM.ArgumentsCons signal []
+      LLVM.ArgumentsNil
+    )
+    []
+  return ()
 
 -- Compared to the old implementation, we replaced StructVars & LocalVars with Env'
 -- and we remove phase 1. Functionality of phase 1 is replaced as follows:
