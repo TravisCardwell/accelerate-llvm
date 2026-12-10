@@ -51,7 +51,7 @@ instance Downcast Metadata LLVM.ValMd where
 
 instance Downcast MetadataNode LLVM.ValMd where
   downcast (MetadataNode n)            = LLVM.ValMdNode (downcast n)
-  downcast (MetadataNodeReference r)   = LLVM.ValMdRef r
+  downcast (MetadataNodeReference r)   = LLVM.ValMdRef (LLVM.UnnamedMdIdx r)
 
 downcastInstructionMetadata :: InstructionMetadata -> [(String, LLVM.ValMd)]
 downcastInstructionMetadata = map (fmap downcast)

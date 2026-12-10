@@ -537,7 +537,7 @@ createNamedMetadata offset md = go (HashMap.toList md) (Seq.empty, Seq.empty)
          -> (ShortByteString, Seq [Maybe Metadata])     -- current assoc of the metadata map
          -> (LP.NamedMd, Seq LP.UnnamedMd)
     meta n (key, vals)
-      = let node i      = i + n
+      = let node i      = LP.UnnamedMdIdx $ i + n
             nodes       = Seq.mapWithIndex (\i x -> LP.UnnamedMd (node i) (LP.ValMdNode (downcast (F.toList x))) False) vals
             name        = LP.NamedMd (SBS8.unpack key) [ node i | i <- [0 .. Seq.length vals - 1] ]
         in
@@ -549,7 +549,7 @@ createMetadata md = zipWith convert [0..] $ F.toList md
     convert :: Int -> [Maybe Metadata] -> LP.UnnamedMd
     -- TODO: Currently we never mark metadata as distinct,
     -- should we allow marking it as distinct?
-    convert idx vals = LP.UnnamedMd idx (downcast vals) False
+    convert idx vals = LP.UnnamedMd (LP.UnnamedMdIdx idx) (downcast vals) False
 
 
 -- Debug
