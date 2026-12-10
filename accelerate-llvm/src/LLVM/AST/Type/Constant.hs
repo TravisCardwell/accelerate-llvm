@@ -97,9 +97,8 @@ instance Downcast (Constant a) (LLVM.Typed LLVM.Value) where
         = case s of
             TypeFloat                        -> LLVM.Typed (LLVM.PrimType (LLVM.FloatType LLVM.Float)) (LLVM.ValFloat v)
             TypeDouble                       -> LLVM.Typed (LLVM.PrimType (LLVM.FloatType LLVM.Double)) (LLVM.ValDouble v)
-            TypeHalf | Half (CUShort _u) <- v ->
-              -- LLVM.Typed (LLVM.PrimType (LLVM.FloatType LLVM.Half)) (_ _u)
-              error "TODO: Half floats unsupported by llvm-pretty"
+            TypeHalf | Half (CUShort u) <- v ->
+              LLVM.Typed (LLVM.PrimType (LLVM.FloatType LLVM.Half)) (LLVM.ValHalf (LLVM.FPHalf u))
 
       singlePrim :: SingleType s -> Dict (Prim s)
       singlePrim (NumSingleType s) = numPrim s
