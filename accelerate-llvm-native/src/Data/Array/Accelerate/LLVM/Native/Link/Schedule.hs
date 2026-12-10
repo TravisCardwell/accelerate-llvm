@@ -586,7 +586,24 @@ convert :: forall env. CoroutineBuilder -> ImportsBuilder -> InAwhile -> Env' en
 convert coroutine imports inAwhile env = \case
   Return -> returnNull
 
-  -- TODO Alet
+  -- Optimization when the Ref is released right after it is read: move the
+  -- reference instead of retaining and then releasing.
+  Alet lhs@LeftHandSideSingle{} (RefRead ref) (Release subset next)
+    | refIdx  <- SuccIdx (varIdx ref)
+    , dropped <- IdxSet.subsetDropped subset
+    , refIdx `IdxSet.member` dropped
+    -> do
+      val <- readRef inAwhile env ref
+      let env' = Push env val
+      release env' $ IdxSet.remove refIdx dropped
+      convert coroutine imports inAwhile (subsetEnv subset env') next
+
+  Alet lhs bnd next
+    | LeftHandSideWildcard{} <- lhs -> convert' next
+    | otherwise -> do
+        values <- convertBinding coroutine inAwhile env (lhsToTupR lhs) bnd
+        env'   <- convertBind env lhs values
+        convert coroutine imports inAwhile env' next
 
   Release subset a -> do
     env' <- subEnv subset env
@@ -842,6 +859,143 @@ convertTernaryFun coroutine imports inAwhile env (Slam lhs1 (Slam lhs2 f)) x y z
   convertBinaryFun coroutine imports inAwhile env (Slam (LeftHandSidePair lhs1 lhs2) f) (TupRpair x y) z
 convertTernaryFun _ _ _ _ _ _ _ _ =
   internalError "Expected function with three arguments"
+
+-- | Generate code for a binding, returning the values it produces
+convertBinding
+  :: CoroutineBuilder
+  -> InAwhile
+  -> Env' env
+  -> BasesR t
+  -> Binding env t
+  -> CodeGen Native (Values t)
+convertBinding coroutine inAwhile env baseTp = \case
+  Compute expr -> do
+    result <- llvmOfExp (convertArrayInstr env) expr
+    return $ operandsToValues inAwhile baseTp result
+
+  NewSignal{} -> do
+    offset <- coroutineDeclare coroutine inAwhile (primType @Word)
+    storeWord 0 =<< coroutineField (primType @Word) inAwhile offset
+    return $
+      TupRpair
+        (inStruct BaseRsignal         offset)
+        (inStruct BaseRsignalResolver offset)
+
+  NewRef ground -> do
+    offset <- coroutineDeclare coroutine inAwhile (toStoragePrimType (BaseRref ground))
+    case ground of
+      GroundRbuffer{} ->
+        storeWord 3 . ptrCast (primType @Word)
+          =<< coroutineField (toStoragePrimType (BaseRref ground)) inAwhile offset
+      GroundRscalar{} -> return ()
+    return $
+      TupRpair
+        (inStruct (BaseRref ground)      offset)
+        (inStruct (BaseRrefWrite ground) offset)
+
+  Alloc shr tp sh -> do
+    bytes <- computeSize env shr sh (integral TypeWord64 (fromIntegral (scalarTypeSize tp)))
+    ptr   <- callBufferAlloc tp bytes
+    return $ inRegister (BaseRground (GroundRbuffer tp)) ptr
+
+  Use{} ->
+    internalError "convertBinding: Use is not implemented yet" -- TODO
+
+  Unit (Var tp idx)
+    | Refl <- scalarReprBase tp -> do
+        ptr <- callBufferAlloc tp (integral TypeWord64 (fromIntegral (scalarTypeSize tp)))
+        val <- prjValue idx env
+        store NonVolatile tp ptr val Nothing
+        return $ inRegister (BaseRground (GroundRbuffer tp)) ptr
+
+  RefRead ref -> do
+    val <- readRef inAwhile env ref
+    -- Retain for this binding since the Ref keeps its reference
+    -- (The case when the Ref is released right away is handled in 'convert'.)
+    retainValue val
+    return $ TupRsingle val
+
+  where
+    inStruct :: BaseR s -> Int -> Values s
+    inStruct tp offset = TupRsingle $
+      Value False tp inAwhile Nothing (Just (Field inAwhile offset))
+
+    inRegister :: BaseR s -> Operand (ReprBaseR s) -> Values s
+    inRegister tp operand = TupRsingle $
+      Value False tp inAwhile (Just operand) Nothing
+
+readRef :: InAwhile -> Env' env -> BaseVar env (Ref t) -> CodeGen Native (Value t)
+readRef inAwhile env ref = case prj' (varIdx ref) env of
+  Value _ (BaseRref ground) _ _ (Just location) -> do
+    let tp = BaseRground ground
+    val <- valueOperand $ Value False tp inAwhile Nothing (Just location)
+    return $ Value False tp inAwhile (Just val) Nothing
+  _ -> internalError "readRef: expected Ref in struct"
+
+-- | Compute the size of a buffer (bytes)
+computeSize
+  :: Env' env
+  -> ShapeR sh
+  -> ExpVars env sh
+  -> Operand Word64
+  -> CodeGen Native (Operand Word64)
+computeSize _ ShapeRz _ acc =
+  return acc
+computeSize env (ShapeRsnoc shr) (TupRpair vs (TupRsingle v)) acc = do
+  val  <- prjValue (varIdx v) env
+  -- Assumes that Int is 64-bit
+  val' <- instr' $ BitCast scalarType val
+  acc' <- instr' $ Mul numType acc val'
+  computeSize env shr vs acc'
+computeSize _ _ _ _ =
+  internalError "Pair impossible"
+
+-- | Values of the result of a 'Compute'
+--
+-- These values are scalars that are stored in registers.
+operandsToValues :: InAwhile -> BasesR t -> Operands t -> Values t
+operandsToValues _ TupRunit _ = TupRunit
+operandsToValues inAwhile (TupRpair t1 t2) (OP_Pair x1 x2) =
+  TupRpair (operandsToValues inAwhile t1 x1) (operandsToValues inAwhile t2 x2)
+operandsToValues inAwhile (TupRsingle tp@(BaseRground (GroundRscalar t))) x
+  | Refl <- scalarReprBase t
+  = TupRsingle $ Value False tp inAwhile (Just (op t x)) Nothing
+operandsToValues _ _ _ =
+  internalError "operandsToValues: Compute can only produce scalars"
+
+convertArrayInstr
+  :: Env' env
+  -> ArrayInstr env (s -> t)
+  -> Operands s
+  -> CodeGen Native (Operands t)
+convertArrayInstr env arr arg = case arr of
+  Parameter (Var tp idx)
+    | Refl <- scalarReprBase tp -> ir tp <$> prjValue idx env
+  Index (Var tp idx)
+    | GroundRbuffer tp' <- tp -> do
+        ptr  <- prjValue idx env
+        ptr' <- instr' $ GetElementPtr (GEP1 ptr (op scalarTypeInt arg))
+        ir tp' <$> load NonVolatile tp' ptr' Nothing
+    | otherwise ->
+        internalError "convertArrayInstr: buffer impossible"
+
+-- | Allocate a buffer, with a reference count of one
+callBufferAlloc
+  :: ScalarType e
+  -> Operand Word64
+  -> CodeGen Native (Operand (Ptr (BufferEltR e)))
+callBufferAlloc tp bytes =
+  callLocal
+    ( LLVM.lamUnnamed primType
+    $ LLVM.Body
+        (PrimType (PtrPrimType (bufferEltR tp) defaultAddrSpace))
+        Nothing
+        (Label "accelerate_buffer_alloc")
+    )
+    ( LLVM.ArgumentsCons bytes []
+      LLVM.ArgumentsNil
+    )
+    []
 
 -- | Retain values used multiple times in the initial value of a loop
 convertAwhileInitial
