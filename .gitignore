@@ -14,7 +14,7 @@ cabal.sandbox.config
 .stack-work
 tags
 local/
-/stack.yaml.lock
+*.yaml.lock
 .ipynb_checkpoints
 /accelerate-llvm-native/accelerate-llvm-native.buildinfo
 /cabal.project.freeze

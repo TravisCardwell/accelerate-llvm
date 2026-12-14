@@ -1,261 +1,319 @@
 name: CI
 
-# Trigger the workflow on push or pull request
+# TODO fix once we merge to master and start using the AccelerateHS repo again
 on:
-  # workflow_dispatch:
-  pull_request:
-    # branches: [master]
-    types: [synchronize, opened, reopened]
   push:
-    # branches: [main]
-    paths:
-      - '.github/workflows/ci.yml'
-      - 'cabal.project'
-      - 'stack.yaml'
-      - '*/src/**'
-      - '*/test/**'
-      - '*/cbits/**'
+    #branches:
+      #- master
+  pull_request:
   schedule:
-    # additionally run once per week (At 00:00 on Sunday) to maintain cache
+    # Run once per week (at 00:00 on Sunday) to maintain cache
     - cron: '0 0 * * 0'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
 
 jobs:
   cabal:
-    name: cabal | ${{ matrix.sys.os }}-${{ matrix.arch }} ghc-${{ matrix.ghc }} ${{ matrix.mode }}
-    runs-on: ${{ matrix.sys.os }}
+    name: "Cabal: GHC ${{ matrix.ghc }} on ${{ matrix.runner }} (${{ matrix.mode }})"
     strategy:
       fail-fast: false
       matrix:
-        sys:
-          - { os: 'ubuntu-latest',  shell: 'bash' }
-          - { os: 'macOS-latest',   shell: 'bash' }
-          - { os: 'windows-latest', shell: 'msys2 {0}' }
-        arch:
-          - 'x64'
-          - 'ARM64'
+        # Architecture determined by runner
+        # <https://docs.github.com/en/actions/reference/runners/github-hosted-runners>
+        #
+        # macos-latest (temporarily?) disabled because of GitHub capacity
+        # constraints for macOS arm64 runners
+        runner:
+          - ubuntu-latest
+          - windows-latest
+          #- macos-latest
         ghc:
-          - '9.12'
-          - '9.10'
-          - '9.8'
-          - '9.6'
-          - '9.4.8'
+          - 9.4.8
+          - 9.14.2
         mode:
-          - 'debug'
-          - 'release'
+          - debug
+          - release
+        include:
+          - runner: ubuntu-latest
+            shell: bash
+          - runner: windows-latest
+            shell: msys2 {0}
+          #- runner: macos-latest
+            #shell: bash
         exclude:
-          - sys:
-            - os: 'windows-latest'
-            mode: 'debug'
-          - arch: 'ARM64'
+          - runner: windows-latest
+            mode: debug
+          #- runner: macos-latest
+            #mode: debug
+    runs-on: ${{ matrix.runner }}
     defaults:
       run:
-        shell: ${{ matrix.sys.shell }}
+        shell: ${{ matrix.shell }}
 
     steps:
-      - uses: actions/checkout@v3
-
-      - uses: actions/checkout@v3
+      - name: "Checkout"
+        uses: actions/checkout@v7
         with:
-          repository: actions/cache
-          path: .github/actions/cache-always
-          ref: v3
+          submodules: recursive
 
-      # Tweak `action.yml` of `actions/cache@v3` to remove the `post-if`
-      # condition, making it default to `post-if: always ()`.
-      - name: Run actions/cache-always@v3
+      # binutils-gold must be installed on Ubuntu runners because (older
+      # versions of) GHC expects it, but it is no longer installed by default
+      # on newer versions of Ubuntu.
+      - name: "Install system dependencies (Linux)"
+        if: runner.os == 'Linux'
         run: |
-          sed -i'~' -e '/ post-if: /d' .github/actions/cache-always/action.yml
-        shell: bash
+          sudo apt-get update
+          sudo apt-get install -y \
+            binutils-gold \
+            clang \
+            coinor-cbc \
+            cuda-toolkit-13-1 \
+            pkg-config
+          echo '/usr/local/cuda-13.1/bin' >> "${GITHUB_PATH}"
+          echo 'CUDA_PATH=/usr/local/cuda-13.1' | tee -a "${GITHUB_ENV}"
 
-      - uses: msys2/setup-msys2@v2
-        if: matrix.sys.os == 'windows-latest'
+      - name: "Install system dependencies: MSYS2 (Windows)"
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
         with:
-          path-type: inherit
           msystem: clang64
+          path-type: inherit
+          install: >-
+            mingw-w64-clang-x86_64-coin-or-cbc
 
-      - uses: haskell/actions/setup@v2
+      - name: "Install system dependencies: other (Windows)"
+        if: runner.os == 'Windows'
+        run: |
+          choco install cuda -y --no-progress
+
+      - name: "Setup Haskell"
         id: setup-haskell
+        uses: haskell-actions/setup@v2
         with:
           ghc-version: ${{ matrix.ghc }}
           cabal-version: latest
+          cabal-update: false
 
-      - name: Set up environment (ubuntu)
-        if: matrix.sys.os == 'ubuntu-latest'
+      - name: "Update Cabal"
+        run: cabal update
+
+      - name: "Configure"
         run: |
-          wget https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
-          sudo dpkg -i cuda-keyring_1.1-1_all.deb
-          sudo apt-get update
-          sudo apt-get -y install clang cuda-12-9
-          echo "LD_LIBRARY_PATH=/usr/local/cuda-12.9/lib64:/usr/local/cuda-12.9/nvvm/lib64:${LD_LIBRARY_PATH}" >> $GITHUB_ENV
-          echo "/usr/local/cuda-12.9/bin" >> $GITHUB_PATH
-          echo "package accelerate" >> cabal.project
-          if [ ${{ matrix.mode }} == 'release' ]; then
-            echo "  flags: +nofib" >> cabal.project
-          else
-            echo "  flags: +nofib +debug +tracy" >> cabal.project
-            echo "  ghc-options: -optc=-DTRACY_TIMER_FALLBACK -optcxx=-DTRACY_TIMER_FALLBACK" >> cabal.project
-            sudo apt-get -y install pkg-config libcapstone-dev libfreetype-dev libglfw3-dev libgtk-3-dev libtbb-dev
+          local_file='cabal.project.local'
+          cabal_project="cabal-${{ matrix.ghc }}.project"
+          CABAL_OPTS=""
+          if [ -f "${cabal_project}" ] ; then
+            CABAL_OPTS="--project-file=${cabal_project}"
+            local_file="${cabal_project}.local"
           fi
-
-      - name: Set up environment (macOS)
-        if: matrix.sys.os == 'macOS-latest'
-        run: |
-          echo "package accelerate" >> cabal.project
-          if [ ${{ matrix.mode }} == 'release' ]; then
-            echo "  flags: +nofib" >> cabal.project
-          else
-            echo "  flags: +nofib +debug +tracy" >> cabal.project
-            echo "  ghc-options: -optc=-DTRACY_TIMER_FALLBACK -optcxx=-DTRACY_TIMER_FALLBACK" >> cabal.project
-            brew install pkg-config capstone freetype glfw
+          echo "CABAL_OPTS=${CABAL_OPTS}" | tee -a "${GITHUB_ENV}"
+          config_opts=('--enable-tests')
+          if [ "${{ matrix.mode }}" = 'debug' ] ; then
+            config_opts+=('--constraint=accelerate-tracy-lib +tracy')
+            config_opts+=('--constraint=accelerate +bounds-checks +debug +internal-checks +memory-counter')
           fi
+          cabal configure $CABAL_OPTS "${config_opts[@]}"
+          echo "== ${local_file} ==============================================================="
+          cat "${local_file}"
+          echo '================================================================================'
+          cabal build all $CABAL_OPTS --dry-run
 
-      - name: Set up environment (windows)
-        if: matrix.sys.os == 'windows-latest'
+      - name: "Compute cache keys"
+        id: keys
         run: |
-          # https://stackoverflow.com/questions/33969803/how-to-obtain-older-versions-of-packages-using-msys2
-          # https://packages.msys2.org/package/mingw-w64-clang-x86_64-clang
-          curl -LO https://repo.msys2.org/mingw/clang64/mingw-w64-clang-x86_64-clang-18.1.8-1-any.pkg.tar.zst
-          pacman -U --noconfirm mingw-w64-clang-x86_64-clang-18.1.8-1-any.pkg.tar.zst
-          choco install cuda --version=12.9.1.576
-          echo "package accelerate" >> cabal.project
-          echo "  flags: +nofib"    >> cabal.project
+          ts_yyyymm="$(date +%Y%m)"
+          prefix="${{ runner.os }}-${{ runner.arch }}-${ts_yyyymm}-ghc-${{ matrix.ghc }}-cabal-${{ steps.setup-haskell.outputs.cabal-version }}"
+          plan="${{ hashFiles('**/plan.json') }}"
+          echo "store-prefix=${prefix}-store-" >> "$GITHUB_OUTPUT"
+          echo "store=${prefix}-store-${plan}" >> "$GITHUB_OUTPUT"
 
-      - name: Clone submodules
-        run: git submodule update --init --recursive
-
-      - name: Configure
-        run: cabal configure --enable-tests --test-show-details=direct --test-option="--num-threads=1"
-
-      - name: Freeze
-        run: |
-          cabal freeze
-          sed -i'~' -e '/^index-state:/d' cabal.project.freeze
-
-      - name: Run actions/cache-always@v3
-        uses: ./.github/actions/cache-always
+      - name: "Restore cache"
+        id: restore-cache
+        uses: actions/cache/restore@v6
         with:
-          path: |
-            ${{ steps.setup-haskell.outputs.cabal-store }}
-            dist-newstyle
-          key: ${{ runner.os }}-${{ matrix.arch }}-${{ matrix.ghc }}-cabal-${{ hashFiles('cabal.project.freeze') }}
-          restore-keys: |
-            ${{ runner.os }}-${{ matrix.arch }}-${{ matrix.ghc }}-cabal-${{ hashFiles('cabal.project.freeze') }}
-            ${{ runner.os }}-${{ matrix.arch }}-${{ matrix.ghc }}-cabal-
+          path: ${{ steps.setup-haskell.outputs.cabal-store }}
+          key: ${{ steps.keys.outputs.store }}
+          restore-keys: ${{ steps.keys.outputs.store-prefix }}
 
-      - name: Build accelerate-llvm
-        run: cabal build accelerate-llvm
+      - name: "Build dependencies"
+        if: ${{ !steps.restore-cache.outputs.cache-hit }}
+        run: cabal build all $CABAL_OPTS --only-dependencies
 
-      - name: Build accelerate-llvm-native
-        run: cabal build accelerate-llvm-native
+      - name: "Save cache"
+        if: ${{ !steps.restore-cache.outputs.cache-hit }}
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ steps.setup-haskell.outputs.cabal-store }}
+          key: ${{ steps.restore-cache.outputs.cache-primary-key }}
 
-      - name: Build accelerate-llvm-ptx
-        run: cabal build accelerate-llvm-ptx
-        if: matrix.sys.os != 'macOS-latest'
+      - name: "Build accelerate-llvm"
+        run: cabal build accelerate-llvm $CABAL_OPTS
 
-      - name: Test accelerate-llvm-native
+      - name: "Build accelerate-llvm-native"
+        run: cabal build accelerate-llvm-native $CABAL_OPTS
+
+      - name: "Build accelerate-llvm-ptx"
+        run: cabal build accelerate-llvm-ptx $CABAL_OPTS
+
+      - name: "Test accelerate-llvm-native (release)"
+        if: matrix.mode == 'release'
         run: cabal test accelerate-llvm-native
 
-      # Behaviour of cabal haddock has changed: https://github.com/haskell/cabal/issues/8725
-      - name: Haddock accelerate-llvm
-        run: cabal haddock accelerate-llvm --disable-documentation
+      - name: "Haddock accelerate-llvm (release)"
+        if: matrix.mode == 'release'
+        # Behaviour of cabal haddock has changed for the worse:
+        # <https://github.com/haskell/cabal/issues/8725>
+        run: cabal haddock accelerate-llvm $CABAL_OPTS --disable-documentation
 
-      - name: Haddock accelerate-llvm-native
-        run: cabal haddock accelerate-llvm-native --disable-documentation
+      - name: "Haddock accelerate-llvm-native (release)"
+        if: matrix.mode == 'release'
+        # Behaviour of cabal haddock has changed for the worse:
+        # <https://github.com/haskell/cabal/issues/8725>
+        run: cabal haddock accelerate-llvm-native $CABAL_OPTS --disable-documentation
 
-      - name: Haddock accelerate-llvm-ptx
-        run: cabal haddock accelerate-llvm-ptx --disable-documentation
-        if: matrix.sys.os != 'macOS-latest'
+      - name: "Haddock accelerate-llvm-ptx (release)"
+        if: matrix.mode == 'release'
+        # Behaviour of cabal haddock has changed for the worse:
+        # <https://github.com/haskell/cabal/issues/8725>
+        run: cabal haddock accelerate-llvm-ptx $CABAL_OPTS --disable-documentation
 
   stack:
-    name: stack | ${{ matrix.sys.os }}-${{ matrix.arch }}
-    runs-on: ${{ matrix.sys.os }}
+    name: "Stack: GHC ${{ matrix.ghc }} on ${{ matrix.runner }}"
     strategy:
       fail-fast: false
       matrix:
-        sys:
-          - { os: 'ubuntu-latest',  shell: 'bash' }
-          - { os: 'macOS-latest',   shell: 'bash' }
-          - { os: 'windows-latest', shell: 'msys2 {0}' }
-        arch:
-          - 'x64'
-          - 'ARM64'
-        exclude:
-          - arch: 'ARM64'
+        # Architecture determined by runner
+        # <https://docs.github.com/en/actions/reference/runners/github-hosted-runners>
+        #
+        # macos-latest (temporarily?) disabled because of GitHub capacity
+        # constraints for macOS arm64 runners
+        runner:
+          - ubuntu-latest
+          - windows-latest
+          #- macos-latest
+        ghc:
+          - 9.4.8
+          - 9.14.2
+        include:
+          - runner: ubuntu-latest
+            shell: bash
+          - runner: windows-latest
+            shell: msys2 {0}
+          #- runner: macos-latest
+            #shell: bash
+    runs-on: ${{ matrix.runner }}
+    env:
+      STACK_YAML: stack-${{ matrix.ghc }}.yaml
     defaults:
       run:
-        shell: ${{ matrix.sys.shell }}
+        shell: ${{ matrix.shell }}
 
     steps:
-      - uses: actions/checkout@v3
-
-      - uses: actions/checkout@v3
+      - name: "Checkout"
+        uses: actions/checkout@v7
         with:
-          repository: actions/cache
-          path: .github/actions/cache-always
-          ref: v3
+          submodules: recursive
 
-      # Tweak `action.yml` of `actions/cache@v3` to remove the `post-if`
-      # condition, making it default to `post-if: always ()`.
-      - name: Run actions/cache-always@v3
+      # binutils-gold must be installed on Ubuntu runners because (older
+      # versions of) GHC expects it, but it is no longer installed by default
+      # on newer versions of Ubuntu.
+      - name: "Install system dependencies (Linux)"
+        if: runner.os == 'Linux'
         run: |
-          sed -i'~' -e '/ post-if: /d' .github/actions/cache-always/action.yml
-        shell: bash
+          sudo apt-get update
+          sudo apt-get install -y \
+            binutils-gold \
+            clang \
+            coinor-cbc \
+            cuda-toolkit-13-1 \
+            pkg-config
+          echo '/usr/local/cuda-13.1/bin' >> "${GITHUB_PATH}"
+          echo 'CUDA_PATH=/usr/local/cuda-13.1' | tee -a "${GITHUB_ENV}"
 
-      - uses: msys2/setup-msys2@v2
-        if: matrix.sys.os == 'windows-latest'
+      - name: "Install system dependencies: MSYS2 (Windows)"
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
         with:
-          path-type: inherit
           msystem: clang64
+          path-type: inherit
+          install: >-
+            mingw-w64-clang-x86_64-coin-or-cbc
 
-      - uses: haskell/actions/setup@v2
+      - name: "Install system dependencies: other (Windows)"
+        if: runner.os == 'Windows'
+        run: |
+          choco install cuda -y --no-progress
+
+      - name: "Setup Haskell"
         id: setup-haskell
+        uses: haskell-actions/setup@v2
         with:
+          ghc-version: ${{ matrix.ghc }}
           enable-stack: true
+          stack-version: latest
           stack-no-global: true
 
-      - name: actions/cache-always@v3
-        uses: ./.github/actions/cache-always
+      - name: "Compute cache keys"
+        id: keys
+        run: |
+          ts_yyyymm="$(date +%Y%m)"
+          prefix="${{ runner.os }}-${{ runner.arch }}-${ts_yyyymm}-ghc-${{ matrix.ghc }}-stack-${{ steps.setup-haskell.outputs.stack-version }}"
+          deps="${{ hashFiles(env.STACK_YAML, '**/*.cabal') }}"
+          src="${{ hashFiles('**/*.hs', '**/*.hs-boot', '**/*.lhs') }}"
+          echo "root-prefix=${prefix}-root-"              >> "$GITHUB_OUTPUT"
+          echo "root=${prefix}-root-${deps}"              >> "$GITHUB_OUTPUT"
+          echo "work-prefix=${prefix}-work-"              >> "$GITHUB_OUTPUT"
+          echo "work-prefix-deps=${prefix}-work-${deps}-" >> "$GITHUB_OUTPUT"
+          echo "work=${prefix}-work-${deps}-${src}"       >> "$GITHUB_OUTPUT"
+
+      - name: "Restore root cache"
+        id: restore-root-cache
+        uses: actions/cache/restore@v6
         with:
-          path: |
-            ${{ steps.setup-haskell.outputs.stack-root }}
-            .stack-work
-          key: ${{ runner.os }}-${{ matrix.arch }}-stack-${{ hashFiles('stack.yaml') }}
+          path: ${{ steps.setup-haskell.outputs.stack-root }}
+          key: ${{ steps.keys.outputs.root }}
+          restore-keys: ${{ steps.keys.outputs.root-prefix }}
+
+      - name: "Restore work cache"
+        id: restore-work-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: "**.stack-work"
+          key: ${{ steps.keys.outputs.work }}
           restore-keys: |
-            ${{ runner.os }}-${{ matrix.arch }}-stack-${{ hashFiles('stack.yaml') }}
-            ${{ runner.os }}-${{ matrix.arch }}-stack-
+            ${{ steps.keys.outputs.work-prefix-deps }}
+            ${{ steps.keys.outputs.work-prefix }}
 
-      # TODO: LLVM and Cuda are commented out here to make CI work on this
-      # so-far Native-only refactor of the backend
-      - name: Set up environment (ubuntu)
-        if: matrix.sys.os == 'ubuntu-latest'
-        run: |
-          wget https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
-          sudo dpkg -i cuda-keyring_1.1-1_all.deb
-          sudo apt-get update
-          sudo apt-get -y install clang cuda-12-9
-          echo "LD_LIBRARY_PATH=/usr/local/cuda-12.9/lib64:/usr/local/cuda-12.9/nvvm/lib64:${LD_LIBRARY_PATH}" >> $GITHUB_ENV
-          echo "/usr/local/cuda-12.9/bin" >> $GITHUB_PATH
-
-      - name: Set up environment (windows)
-        if: matrix.sys.os == 'windows-latest'
-        run: |
-          # https://stackoverflow.com/questions/33969803/how-to-obtain-older-versions-of-packages-using-msys2
-          # https://packages.msys2.org/package/mingw-w64-clang-x86_64-clang
-          curl -LO https://repo.msys2.org/mingw/clang64/mingw-w64-clang-x86_64-clang-18.1.8-1-any.pkg.tar.zst
-          pacman -U --noconfirm mingw-w64-clang-x86_64-clang-18.1.8-1-any.pkg.tar.zst
-          choco install cuda --version=12.9.1.576
-
-      - name: Setup
+      - name: "Setup"
         run: stack setup
 
-      - name: Build accelerate-llvm
+      - name: "Build dependencies"
+        run: stack build --only-dependencies
+
+      - name: "Save root cache"
+        if: ${{ !cancelled() && steps.restore-root-cache.outcome == 'success' && steps.restore-root-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ steps.setup-haskell.outputs.stack-root }}
+          key: ${{ steps.restore-root-cache.outputs.cache-primary-key }}
+
+      - name: "Build accelerate-llvm"
         run: stack build accelerate-llvm
 
-      - name: Build accelerate-llvm-native
+      - name: "Build accelerate-llvm-native"
         run: stack build accelerate-llvm-native
 
-      - name: Build accelerate-llvm-ptx
+      - name: "Build accelerate-llvm-ptx"
         run: stack build accelerate-llvm-ptx
-        if: matrix.sys.os != 'macOS-latest'
 
-# vi: nospell
+      - name: "Save work cache"
+        if: ${{ !cancelled() && steps.restore-work-cache.outcome == 'success' && steps.restore-work-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v6
+        with:
+          path: '**/.stack-work'
+          key: ${{ steps.restore-work-cache.outputs.cache-primary-key }}

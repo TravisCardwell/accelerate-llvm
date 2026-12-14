@@ -1,0 +1,75 @@
+snapshot: lts-24.72
+
+packages:
+  - accelerate-llvm
+  - accelerate-llvm-native
+  - accelerate-llvm-ptx
+
+  # Adjust the following to install tracy-capture (Tracy CLI program) and/or
+  # tracy-profiler (Tracy GUI program), referencing a local copy of the Stack
+  # packages from <https://github.com/AccelerateHS/accelerate-tracy>, adjusting
+  # paths if necessary.
+
+  #- ../accelerate-tracy/accelerate-tracy-capture-stack
+  #- ../accelerate-tracy/accelerate-tracy-profiler-stack
+
+extra-deps:
+
+  # accelerate
+  - bytestring-encoding-0.1.2.0
+  - MIP-0.2.0.1
+  - OptDir-0.1.0
+
+  # accelerate-llvm
+  - monadLib-3.10.3
+
+  # accelerate-llvm-ptx
+  - cuda-0.13.0.0
+
+  # Comment out the following when developing the Tracy packages locally.
+
+  - git: https://github.com/AccelerateHS/accelerate-tracy.git
+    commit: 'a3809504b718033273401fd422617ce138ca041f'
+    subdirs:
+      - accelerate-tracy-lib
+      - accelerate-tracy-capture
+      - accelerate-tracy-profiler
+
+  # Uncomment the following when developing the Tracy packages locally,
+  # adjusting paths if necessary.
+
+  #- ../accelerate-tracy/accelerate-tracy-lib
+  #- ../accelerate-tracy/accelerate-tracy-capture
+  #- ../accelerate-tracy/accelerate-tracy-profiler
+
+  # Comment out the following when developing the accelerate package locally.
+
+  - git: https://github.com/ivogabe/accelerate.git
+    commit: 'a2bfa8b72a33f993d7e281f661dee73bf2532c93'
+
+  # Uncomment the following when developing the accelerate package locally,
+  # adjusting paths if necessary.
+
+  #- ../accelerate
+
+flags:
+
+  # This `zlib` flag allows it to build on Windows, using bundled C sources.
+  # On Linux and macOS, `-lz` is used to link `zlib` directly.  Comment it out
+  # if you want to use `pkg-config`.
+
+  zlib:
+    pkg-config: false
+
+  # Adjust the following to enable `tracy` flags.
+
+  #accelerate-tracy-lib:
+    #tracy: true
+
+  # Adjust the following to enable `accelerate` flags.
+
+  #accelerate:
+    #debug: true
+    #bounds-checks: true
+    #memory-counter: true
+    #internal-checks: true
